@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>手勢猜拳</title>
+<style>
+:root{--bg:#10131a;--panel:#1b2030;--ink:#f3f4f8;--mute:#9aa3b8;--acc:#ffcc33;--win:#3ddc84;--lose:#ff5c6c;--draw:#7aa7ff}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Noto Sans TC","PingFang TC",sans-serif;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  display:flex;flex-direction:column;align-items:center;-webkit-user-select:none;user-select:none}
+.wrap{width:100%;max-width:520px;padding:12px;display:flex;flex-direction:column;gap:10px}
+h1{font-size:20px;display:flex;justify-content:space-between;align-items:center}
+.score{display:flex;gap:8px;font-size:14px}
+.score span{background:var(--panel);padding:4px 10px;border-radius:999px}
+.score b{color:var(--acc)}
+.stage{position:relative;width:100%;aspect-ratio:3/4;background:#000;border-radius:16px;overflow:hidden}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.mirror{transform:scaleX(-1)}
+.live{position:absolute;left:10px;top:10px;background:rgba(0,0,0,.6);padding:4px 12px;border-radius:999px;font-size:15px}
+.count{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:110px;font-weight:800;
+  color:var(--acc);text-shadow:0 4px 24px rgba(0,0,0,.7);pointer-events:none}
+.msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;
+  background:rgba(0,0,0,.75);text-align:center;padding:20px}
+.vs{display:grid;grid-template-columns:1fr auto 1fr;gap:8px;align-items:center;background:var(--panel);border-radius:16px;padding:14px;text-align:center}
+.vs .big{font-size:52px;line-height:1.1}
+.vs small{color:var(--mute);font-size:13px;display:block}
+.vs .mid{font-weight:800;color:var(--mute)}
+.result{text-align:center;font-size:26px;font-weight:800;min-height:39px}
+.win{color:var(--win)}.lose{color:var(--lose)}.draw{color:var(--draw)}
+.btns{display:flex;gap:10px}
+button{flex:1;min-height:52px;border:0;border-radius:14px;font:inherit;font-size:18px;font-weight:700;cursor:pointer}
+#go{background:var(--acc);color:#1a1a1a}
+#go:disabled{opacity:.5}
+.sub{background:var(--panel);color:var(--ink);flex:0 0 auto;padding:0 16px;font-size:15px}
+.tip{color:var(--mute);font-size:13px;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>✊✌️✋ 手勢猜拳
+    <div class="score"><span>贏 <b id="sW">0</b></span><span>輸 <b id="sL">0</b></span><span>平 <b id="sD">0</b></span></div>
+  </h1>
+
+  <div class="stage">
+    <video id="video" class="mirror" autoplay playsinline muted></video>
+    <canvas id="overlay" class="mirror"></canvas>
+    <div class="live" id="live">偵測中：—</div>
+    <div class="count" id="count"></div>
+    <div class="msg" id="msg">
+      <div style="font-size:18px">正在載入手勢辨識模型…</div>
+      <div class="tip">第一次需要下載約 8MB，請稍候</div>
+    </div>
+  </div>
+
+  <div class="vs">
+    <div><small>你</small><div class="big" id="pEmoji">❔</div><small id="pName">—</small></div>
+    <div class="mid">VS</div>
+    <div><small>電腦</small><div class="big" id="cEmoji">❔</div><small id="cName">—</small></div>
+  </div>
+  <div class="result" id="result"></div>
+
+  <div class="btns">
+    <button id="go" disabled>開始猜拳</button>
+    <button class="sub" id="flip">切換鏡頭</button>
+  </div>
+  <p class="tip">把手放進畫面中：握拳＝石頭、比 2 隻手指＝剪刀、張開 5 指＝布</p>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+const G = {
+  rock:     { name: "石頭", emoji: "✊" },
+  scissors: { name: "剪刀", emoji: "✌️" },
+  paper:    { name: "布",   emoji: "✋" },
+};
+const KEYS = ["rock", "scissors", "paper"];
+const BEATS = { rock: "scissors", scissors: "paper", paper: "rock" };
+
+let landmarker = null, stream = null, facing = "user";
+let current = null;          // 目前即時判斷的手勢
+let history = [];            // 最近幾幀的判斷結果，用來穩定
+let playing = false;
+const score = { W: 0, L: 0, D: 0 };
+
+/* ---------- 手勢判斷 ---------- */
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
+
+function classify(lm) {
+  const wrist = lm[0];
+  // 四指：指尖離手腕比 PIP 關節遠 → 伸直
+  const finger = (tip, pip) => dist(lm[tip], wrist) > dist(lm[pip], wrist) * 1.1;
+  const index = finger(8, 6), middle = finger(12, 10), ring = finger(16, 14), pinky = finger(20, 18);
+  // 拇指：指尖離小指根部比 IP 關節遠 → 張開
+  const thumb = dist(lm[4], lm[17]) > dist(lm[3], lm[17]) * 1.05;
+  const n = [index, middle, ring, pinky].filter(Boolean).length;
+
+  if (n === 0) return "rock";
+  if (index && middle && !ring && !pinky) return "scissors";
+  if (n === 4) return "paper";
+  if (n >= 3 && thumb) return "paper";
+  return null;
+}
+
+/* ---------- 相機 ---------- */
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await video.play();
+  const m = facing === "user";
+  video.classList.toggle("mirror", m);
+  canvas.classList.toggle("mirror", m);
+}
+
+/* ---------- 偵測迴圈 ---------- */
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+               [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+let lastTime = -1;
+
+function loop() {
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastTime) {
+    lastTime = video.currentTime;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const res = landmarker.detectForVideo(video, performance.now());
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    let g = null;
+    if (res.landmarks && res.landmarks.length) {
+      const lm = res.landmarks[0];
+      g = classify(lm);
+      const W = canvas.width, H = canvas.height;
+      ctx.lineWidth = 4; ctx.strokeStyle = "#ffcc33";
+      for (const [a, b] of LINKS) {
+        ctx.beginPath(); ctx.moveTo(lm[a].x * W, lm[a].y * H); ctx.lineTo(lm[b].x * W, lm[b].y * H); ctx.stroke();
+      }
+      ctx.fillStyle = "#fff";
+      for (const p of lm) { ctx.beginPath(); ctx.arc(p.x * W, p.y * H, 5, 0, 7); ctx.fill(); }
+    }
+    history.push(g);
+    if (history.length > 8) history.shift();
+    current = g;
+    $("live").textContent = "偵測中：" + (g ? G[g].emoji + " " + G[g].name : (res.landmarks?.length ? "看不出來" : "沒看到手"));
+  }
+  requestAnimationFrame(loop);
+}
+
+// 取最近幾幀出現最多次的手勢
+function stableGesture() {
+  const c = {};
+  for (const g of history) if (g) c[g] = (c[g] || 0) + 1;
+  let best = null, n = 0;
+  for (const k in c) if (c[k] > n) { best = k; n = c[k]; }
+  return best;
+}
+
+/* ---------- 遊戲 ---------- */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function play() {
+  if (playing) return;
+  playing = true;
+  $("go").disabled = true;
+  $("result").textContent = "";
+  $("result").className = "result";
+  $("pEmoji").textContent = $("cEmoji").textContent = "❔";
+  $("pName").textContent = $("cName").textContent = "—";
+
+  for (const t of ["3", "2", "1", "出！"]) {
+    $("count").textContent = t;
+    if (navigator.vibrate) navigator.vibrate(40);
+    await sleep(t === "出！" ? 450 : 700);
+  }
+  $("count").textContent = "";
+
+  const p = stableGesture();
+  const c = KEYS[Math.floor(Math.random() * 3)];
+  $("cEmoji").textContent = G[c].emoji;
+  $("cName").textContent = G[c].name;
+
+  const r = $("result");
+  if (!p) {
+    $("pEmoji").textContent = "🤷";
+    $("pName").textContent = "沒辨識到";
+    r.textContent = "沒看清楚你的手，再來一次！";
+  } else {
+    $("pEmoji").textContent = G[p].emoji;
+    $("pName").textContent = G[p].name;
+    if (p === c) { score.D++; r.textContent = "平手 🤝"; r.classList.add("draw"); }
+    else if (BEATS[p] === c) { score.W++; r.textContent = "你贏了！🎉"; r.classList.add("win"); }
+    else { score.L++; r.textContent = "你輸了 😢"; r.classList.add("lose"); }
+    $("sW").textContent = score.W; $("sL").textContent = score.L; $("sD").textContent = score.D;
+  }
+  $("go").textContent = "再玩一次";
+  $("go").disabled = false;
+  playing = false;
+}
+
+$("go").onclick = play;
+$("flip").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  try { await startCamera(); } catch (e) { showError(e); }
+};
+
+function showError(e) {
+  const m = $("msg");
+  m.style.display = "flex";
+  let hint = "請確認已允許相機權限，並用 HTTPS 網址開啟這個頁面。";
+  if (!window.isSecureContext) hint = "這個頁面不是 HTTPS，手機瀏覽器會擋相機。請把檔案放到 GitHub Pages 等 HTTPS 網址再開。";
+  m.innerHTML = '<div style="font-size:18px">無法啟動</div><div class="tip"></div><div class="tip"></div>';
+  m.children[1].textContent = hint;
+  m.children[2].textContent = String(e && e.message || e);
+}
+
+/* ---------- 初始化 ---------- */
+(async () => {
+  try {
+    await startCamera();
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const opts = (delegate) => ({
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate,
+      },
+      runningMode: "VIDEO",
+      numHands: 1,
+    });
+    try { landmarker = await HandLandmarker.createFromOptions(fileset, opts("GPU")); }
+    catch { landmarker = await HandLandmarker.createFromOptions(fileset, opts("CPU")); }
+    $("msg").style.display = "none";
+    $("go").disabled = false;
+    loop();
+  } catch (e) {
+    console.error(e);
+    showError(e);
+  }
+})();
+</script>
+</body>
+</html>
